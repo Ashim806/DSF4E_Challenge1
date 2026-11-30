@@ -1,0 +1,8 @@
+pandas>=2.0
+numpy>=1.24
+matplotlib>=3.10
+seaborn>=0.13
+ezdxf>=1.1
+shapely>=2.0
+jupyter
+nbconvert
