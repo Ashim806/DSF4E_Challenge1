@@ -1,5 +1,7 @@
 """Shared plot settings so that every customer has the same colour/marker in all figures."""
 import matplotlib.pyplot as plt
+import numpy as np
+from matplotlib.cbook import boxplot_stats
 from matplotlib.colors import LinearSegmentedColormap
 
 CUSTOMERS = [
@@ -39,6 +41,36 @@ def set_style():
         "axes.titlesize": 12, "axes.titleweight": "bold", "axes.titlelocation": "left",
         "legend.frameon": False, "font.size": 10, "lines.linewidth": 2,
     })
+
+
+def box_with_points(ax, values, pos, customer, rng, log=False, offset=0.0, size=30, alpha=1.0, jitter=0.18):
+    """Horizontal box plot of one customer's values, with every part drawn as a point.
+
+    log=True computes box, whiskers and the 1.5 x IQR outlier rule on log10(values + offset), so they
+    match a log axis and the log-scale outlier analysis (offset=1 for counts that can be 0).
+    Points outside the whiskers (= outliers) are drawn hollow. Returns the outlier mask.
+    """
+    v = np.asarray(values, dtype=float)
+    t = np.log10(v + offset) if log else v
+    st = boxplot_stats(t)[0]
+    out = (t < st["whislo"]) | (t > st["whishi"])
+    if log:
+        for k in ("med", "q1", "q3", "whislo", "whishi"):
+            st[k] = 10 ** st[k] - offset
+    ax.bxp([st], positions=[pos], orientation="horizontal", widths=0.5, showfliers=False,
+           medianprops=dict(color=INK, lw=2), boxprops=dict(color=MUTED),
+           whiskerprops=dict(color=MUTED), capprops=dict(color=MUTED))
+    y = pos + rng.uniform(-jitter, jitter, len(v))
+    ax.scatter(v[~out], y[~out], s=size, color=COLORS[customer], marker=MARKERS[customer],
+               edgecolor=SURFACE, lw=0.8, alpha=alpha, zorder=3)
+    ax.scatter(v[out], y[out], s=size * 1.6, facecolor="none", edgecolor=COLORS[customer],
+               marker=MARKERS[customer], lw=1.6, zorder=4)
+    return out
+
+
+def outlier_legend_handle(text="hollow = outlier (outside the whiskers, 1.5 × IQR)"):
+    return plt.Line2D([], [], marker="o", ls="", markersize=9, markerfacecolor="none",
+                      markeredgecolor=INK_2, markeredgewidth=1.6, label=text)
 
 
 def customer_legend(ax, customers=CUSTOMERS, **kw):

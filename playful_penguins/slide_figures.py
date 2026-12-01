@@ -107,22 +107,18 @@ ax.set_axis_off()
 ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.02), ncols=1, fontsize=14, handlelength=1.5)
 save(fig, "geo1_box")
 
-# 3. Distribution of the cutting length --------------------------------------------------
+# 3. Distribution of the cutting length (linear axis: the skew is directly visible) ---------
 L = df.cutting_length / 1000
 fig, ax = plt.subplots(figsize=(7.4, 4.3))
-ax.hist(L, bins=np.logspace(np.log10(0.1), np.log10(30), 16), color=ps.ACCENT, edgecolor=ps.SURFACE, lw=1.5)
-ax.set_xscale("log")
+ax.hist(L, bins=np.arange(0, np.ceil(L.max()) + 1, 1.0), color=ps.ACCENT, edgecolor=ps.SURFACE, lw=1.5)
+ax.axvline(L.median(), color=ps.INK, lw=2.5, label=f"median {L.median():.1f} m")
+ax.axvline(L.mean(), color=ERROR, lw=2.5, label=f"mean {L.mean():.1f} m")
 ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g} m"))
-ax.set_xticks([0.1, 0.3, 1, 3, 10, 30])
-top = ax.get_ylim()[1]
-ax.set_ylim(0, top * 1.45)
-for v, txt, col, yy, ha, f in [(L.median(), f"median {L.median():.1f} m", ps.INK, 1.33, "right", 0.94),
-                                (L.mean(), f"mean {L.mean():.1f} m", ERROR, 1.33, "left", 1.07)]:
-    ax.axvline(v, color=col, lw=2.5)
-    ax.text(v * f, top * yy, txt, color=col, fontsize=14, fontweight="bold", ha=ha)
-ax.set_xlabel("cutting length per part (log scale)")
+ax.set_xlim(0, np.ceil(L.max()) + 1)
+ax.set_xlabel("cutting length per part")
 ax.set_ylabel("number of parts")
 ax.grid(axis="x", visible=False)
+ax.legend(loc="upper right", fontsize=15)
 save(fig, "cutting_length_hist")
 
 # 4. Pieces ordered vs. cutting work -----------------------------------------------------
