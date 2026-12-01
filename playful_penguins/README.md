@@ -7,13 +7,13 @@ complexity-related features (provided, corrected and additional) for LaserCut's 
 
 | file / folder | content |
 |---|---|
-| `playful_penguins_presentation.pptx` | presentation slides (main part + appendix, speaker notes included); `playful_penguins_presentation.pdf` = the same slides as PDF |
+| `presentation/playful_penguins_presentation.pptx` | presentation slides (main part + appendix, speaker notes included); `.pdf` = the same slides as PDF |
 | `1-Data_Prep.ipynb` | data preparation: quality checks and cleaning of the sales data, linking with the DXF files, validation of the provided helper functions, feature calculation, imputation of missing customers/quantities, export |
 | `2-EDA.ipynb` | explorative data analysis: customer structure, provided complexity features (univariate, bivariate/multivariate, outliers, PCA), interpretation and limitations |
 | `3-Additional_Features.ipynb` | additional complexity features: definition and technical relevance, validation on selected drawings, analysis, added value |
 | `helpers.py` | **final, corrected** helper functions (bounding box, cutting length, holes, contours, additional features, plotting) |
 | `helpers_original.py` | helper functions as provided – only used in `1-Data_Prep.ipynb` to show and quantify their errors |
-| `plot_style.py` | shared plot settings (fixed colour and marker per customer) |
+| `plot_style.py` | shared plot settings (fixed colour and marker per customer) and small plotting helpers |
 | `slide_figures.py` | simplified, large-font figures for the presentation (`reports/figures/slides/`) |
 | `data/raw/` | original data, unchanged: `customers_sales.csv` and `dxf/Geo (1).DXF … Geo (80).DXF` |
 | `data/interim/` | `sales_clean.csv` (cleaned sales data), `dxf_features.csv` (features per drawing), `feature_validation.csv` (original vs. corrected features) |

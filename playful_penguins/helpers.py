@@ -1,28 +1,17 @@
-"""
-Helper functions for the LaserCut DXF analysis (final, corrected version).
+"""Helper functions for the LaserCut DXF analysis (corrected version of helpers_original.py).
 
-The original module (see helpers_original.py) was checked against the drawings and
-against the extents stored in the DXF headers. The following problems were found
-and fixed here (details in 1-Data_Prep.ipynb):
+Fixes compared to the provided code (validated in 1-Data_Prep.ipynb):
+1. get_dxf_bounds: arcs were treated as full circles, and POINT markers were included.
+2. get_cutting_length: the arc angle was |end - start| (DXF arcs run counter-clockwise),
+   and construction lines that are not cut were counted.
+3. get_number_of_holes: holes were only searched in CIRCLEs and closed polylines, but the files
+   contain no polylines; round outer contours were counted as holes.
+4. plot_dxf: arcs were not drawn.
 
-1. get_dxf_bounds: ARCs were treated as full circles -> bounding boxes far too big
-   for parts with large arcs (e.g. Geo (1): 2110 x 2110 mm instead of 1600 x 305 mm).
-   POINT entities (marking points, not cut) were included.
-2. get_cutting_length: the arc angle was computed as |end - start|. DXF arcs run
-   counter-clockwise, so arcs crossing 0 deg got the wrong length (e.g. Geo (71)).
-3. get_number_of_holes: only CIRCLE and *closed polylines* were considered. The files
-   contain no polylines at all (only LINE/ARC/CIRCLE), so cut-outs made of lines and
-   arcs were never counted, and a circle forming the *outer* contour (round blanks,
-   rings) was counted as a hole.
-4. load_dxf_geometry / plot_dxf ignored ARC entities, so plots were incomplete.
-
-Unreadable files raise an exception instead of printing a message and returning None,
-so problems surface immediately rather than as NaN values later. Parsed geometry is
-cached per file (load_cut_lines, get_contours), so repeated calls do not re-read it.
-
-All coordinates are in millimetres ($INSUNITS = 4 in every file).
+All lengths are in mm.
 """
 import math
+import os
 from functools import lru_cache, reduce
 
 import ezdxf
@@ -32,16 +21,23 @@ import shapely
 from shapely.geometry import LineString, Polygon
 from shapely.ops import polygonize_full, unary_union
 
-SAGITTA = 0.01      # mm, max. deviation when approximating arcs/circles by line segments
-GRID = 0.001        # mm, coordinates are snapped to this grid before building contours
+DXF_DIR = "data/raw/dxf"
+SAGITTA = 0.01    # max. deviation (mm) when arcs are approximated by straight segments
+GRID = 0.001      # tolerance (mm) for removing collinear points before corner detection
+SNAP_TOL = 0.01   # line endpoints closer than this (mm) are merged
+GAP_TOL = 1.0     # open gaps smaller than this (mm) are closed
 CUT_TYPES = ("LINE", "ARC", "CIRCLE", "LWPOLYLINE", "POLYLINE")
 
 
-# ---------------------------------------------------------------------------
-# Reading geometry
-# ---------------------------------------------------------------------------
+def dxf_path(n):
+    """Path of drawing number n, e.g. dxf_path(12) -> data/raw/dxf/Geo (12).DXF"""
+    return os.path.join(DXF_DIR, f"Geo ({n}).DXF")
+
+
+# --- Reading geometry ---
+
 def _entity_points(e):
-    """Return the 2D vertices of a cut entity (arcs/circles flattened)."""
+    """2D vertices of a cut entity (arcs and circles approximated by short segments)."""
     etype = e.dxftype()
     if etype == "LINE":
         return [(e.dxf.start.x, e.dxf.start.y), (e.dxf.end.x, e.dxf.end.y)]
@@ -57,10 +53,10 @@ def _entity_points(e):
 
 
 @lru_cache(maxsize=None)
-def _read_cut_lines(path):
-    msp = ezdxf.readfile(path).modelspace()
+def load_cut_lines(path):
+    """All cut geometry of a drawing as shapely LineStrings (POINT markers are not cut)."""
     lines = []
-    for e in msp:
+    for e in ezdxf.readfile(path).modelspace():
         if e.dxftype() in CUT_TYPES:
             pts = _entity_points(e)
             if len(pts) >= 2:
@@ -68,165 +64,153 @@ def _read_cut_lines(path):
     return tuple(lines)
 
 
-def load_cut_lines(path):
-    """Return all cut geometry of a DXF file as a list of shapely LineStrings.
-
-    POINT entities are ignored: they mark positions (e.g. slot centres) but are not cut.
-    """
-    return list(_read_cut_lines(path))
-
+# --- Reference values, only used to validate the features ---
 
 def get_header_extents(path):
-    """Width and height from $EXTMIN/$EXTMAX in the DXF header (written by the CAD system).
-
-    Used only as an independent reference to validate get_dxf_bounds.
-    """
-    h = ezdxf.readfile(path).header
-    (x0, y0, _), (x1, y1, _) = h["$EXTMIN"], h["$EXTMAX"]
+    """Width and height stored by the CAD system in the DXF header ($EXTMIN/$EXTMAX)."""
+    header = ezdxf.readfile(path).header
+    (x0, y0, _), (x1, y1, _) = header["$EXTMIN"], header["$EXTMAX"]
     return x1 - x0, y1 - y0
 
 
-# ---------------------------------------------------------------------------
-# Provided features (corrected)
-# ---------------------------------------------------------------------------
-def get_dxf_bounds(path):
-    """Compute the axis-aligned bounding box (width, height) in mm of the cut geometry."""
-    lines = load_cut_lines(path)
-    if not lines:
-        return None, None
-    min_x, min_y, max_x, max_y = unary_union(lines).bounds
-    return max_x - min_x, max_y - min_y
-
-
-def get_cutting_length(path):
-    """Cutting length in mm = total perimeter of all closed contours (outer + inner).
-
-    Construction lines that do not belong to a closed contour (e.g. slot centre lines
-    marked with POINTs) are not cut by the laser and are therefore excluded.
-    """
-    c = get_contours(path)
-    return sum(p.exterior.length for p in c["outer"] + c["inner"])
-
-
 def get_drawn_length(path):
-    """Exact total length (mm) of ALL drawn LINE/ARC/CIRCLE entities.
-
-    This is what the original get_cutting_length intended (with the arc bug fixed).
-    Used to validate get_cutting_length: drawn length - cutting length = construction lines.
-    """
-    msp = ezdxf.readfile(path).modelspace()
-    total_length = 0.0
-    for e in msp:
+    """Exact length of all drawn entities, construction lines included."""
+    total = 0.0
+    for e in ezdxf.readfile(path).modelspace():
         etype = e.dxftype()
         if etype == "LINE":
             s, t = e.dxf.start, e.dxf.end
-            total_length += math.dist((s.x, s.y), (t.x, t.y))
+            total += math.dist((s.x, s.y), (t.x, t.y))
         elif etype == "CIRCLE":
-            total_length += 2 * math.pi * e.dxf.radius
+            total += 2 * math.pi * e.dxf.radius
         elif etype == "ARC":
-            # DXF arcs always run counter-clockwise from start_angle to end_angle
-            sweep = (e.dxf.end_angle - e.dxf.start_angle) % 360
-            total_length += e.dxf.radius * math.radians(sweep)
+            sweep = (e.dxf.end_angle - e.dxf.start_angle) % 360   # arcs run counter-clockwise
+            total += e.dxf.radius * math.radians(sweep)
         elif etype in ("LWPOLYLINE", "POLYLINE"):
-            total_length += LineString(_entity_points(e)).length
-    return total_length
+            total += LineString(_entity_points(e)).length
+    return total
 
 
-def _snap_endpoints(lines, tol):
-    """Merge line endpoints that lie closer than tol (floating point noise in the CAD export)."""
-    ends = np.array([c for l in lines for c in (l.coords[0], l.coords[-1])])
+def get_provided_bbox(path):
+    """Bounding box (x0, y0, x1, y1) the way the provided code computed it: every arc as a full circle."""
+    xs, ys = [], []
+    for e in ezdxf.readfile(path).modelspace():
+        if e.dxftype() in ("ARC", "CIRCLE"):
+            c, r = e.dxf.center, e.dxf.radius
+            xs += [c.x - r, c.x + r]
+            ys += [c.y - r, c.y + r]
+        elif e.dxftype() == "LINE":
+            xs += [e.dxf.start.x, e.dxf.end.x]
+            ys += [e.dxf.start.y, e.dxf.end.y]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+# --- Contours ---
+
+def _snap_endpoints(lines):
+    """Merge line endpoints closer than SNAP_TOL (floating point noise in the CAD export)."""
+    ends = np.array([c for line in lines for c in (line.coords[0], line.coords[-1])])
     label = np.arange(len(ends))
     dist = np.linalg.norm(ends[:, None] - ends[None], axis=2)
-    for i, j in zip(*np.nonzero(np.triu(dist < tol, k=1))):
+    for i, j in zip(*np.nonzero(np.triu(dist < SNAP_TOL, k=1))):
         label[label == label[j]] = label[i]
-    rep = {lab: ends[label == lab].mean(axis=0) for lab in np.unique(label)}
+    merged = {lab: tuple(ends[label == lab].mean(axis=0)) for lab in np.unique(label)}
     snapped = []
-    for k, l in enumerate(lines):
-        coords = list(l.coords)
-        coords[0], coords[-1] = tuple(rep[label[2 * k]]), tuple(rep[label[2 * k + 1]])
+    for k, line in enumerate(lines):
+        coords = list(line.coords)
+        coords[0], coords[-1] = merged[label[2 * k]], merged[label[2 * k + 1]]
         snapped.append(LineString(coords))
     return snapped
 
 
-def _free_endpoints(lines, tol):
-    """Endpoints that are not connected to any other line (end of an open chain)."""
-    ends = [(k, c) for k, l in enumerate(lines) for c in (l.coords[0], l.coords[-1])]
+def _free_endpoints(lines):
+    """Endpoints that are not connected to any other line."""
     free = []
-    for k, c in ends:
-        p = shapely.Point(c)
-        if sum(l.distance(p) < tol for l in lines) == 1 and not lines[k].is_closed:
-            free.append(c)
+    for line in lines:
+        if line.is_closed:
+            continue
+        for c in (line.coords[0], line.coords[-1]):
+            p = shapely.Point(c)
+            if sum(other.distance(p) < SNAP_TOL for other in lines) == 1:
+                free.append(c)
     return np.array(free)
 
 
-def get_contours(path, snap_tol=0.01, gap_tol=1.0):
-    """Build closed contours from LINE/ARC/CIRCLE entities.
-
-    1. Endpoints closer than snap_tol (mm) are merged (numerical noise).
-    2. Remaining open ends are joined in pairs, shortest gap first, if the gap is
-       smaller than gap_tol (mm); such gaps are drawing errors and are reported.
-    3. Closed rings are found with shapely.polygonize and classified by nesting depth
-       with the even-odd rule: depth 0 = outer contour, 1 = hole, 2 = a separate part
-       lying inside a hole (counted as outer contour), 3 = hole in that part, ...
-       (No drawing in this data set has a part inside a hole.)
-
-    Returns a dict with
-        outer       : outer contours (Polygons), largest first
-        inner       : inner contours (holes / internal cut-outs)
-        depth       : nesting depth of every ring (rings sorted by area, largest first)
-        open_length : length of geometry not belonging to a closed contour
-                      (construction lines such as slot centre lines)
-        gaps_closed : list of gap widths (mm) that were closed in step 2
-    The result is cached per file; the lists are copies, so callers may modify them.
-    """
-    c = _build_contours(path, snap_tol, gap_tol)
-    return {k: list(v) if isinstance(v, (list, tuple)) else v for k, v in c.items()}
+def _close_gaps(lines):
+    """Short bridges between open ends closer than GAP_TOL (shortest gap first, each end used once)."""
+    free = _free_endpoints(lines)
+    if len(free) < 2:
+        return [], []
+    dist = np.linalg.norm(free[:, None] - free[None], axis=2)
+    pairs = sorted((dist[i, j], i, j) for i in range(len(free)) for j in range(i + 1, len(free))
+                   if dist[i, j] < GAP_TOL)
+    bridges, gaps, used = [], [], set()
+    for d, i, j in pairs:
+        if i not in used and j not in used:
+            bridges.append(LineString([free[i], free[j]]))
+            gaps.append(float(d))
+            used.update((i, j))
+    return bridges, gaps
 
 
 @lru_cache(maxsize=None)
-def _build_contours(path, snap_tol, gap_tol):
-    lines = _snap_endpoints(load_cut_lines(path), snap_tol)
-    free = _free_endpoints(lines, snap_tol)
-    gaps = []
-    if len(free) > 1:
-        dist = np.linalg.norm(free[:, None] - free[None], axis=2)
-        pairs = sorted((dist[i, j], i, j) for i in range(len(free)) for j in range(i + 1, len(free))
-                       if dist[i, j] < gap_tol)
-        used = set()
-        for d_ij, i, j in pairs:          # shortest gaps first, every open end used at most once
-            if i in used or j in used:
-                continue
-            lines.append(LineString([free[i], free[j]]))
-            gaps.append(float(d_ij))
-            used.update((i, j))
-    faces, cuts, dangles, invalid = polygonize_full(unary_union(lines))
-    # every closed contour is the exterior ring of exactly one face
+def get_contours(path):
+    """Closed contours of a drawing (cached per file, do not modify the result).
+
+    Closed rings are classified by how many other rings contain them:
+    0 = outer contour, 1 = hole, 2 = a separate part inside a hole, ...
+
+    Returns a dict with
+        outer, inner : contours as Polygons, largest first
+        open_length  : length (mm) of lines that are not part of a closed contour
+        gaps_closed  : widths (mm) of the drawing gaps that were closed
+    """
+    lines = _snap_endpoints(load_cut_lines(path))
+    bridges, gaps = _close_gaps(lines)
+    faces, cuts, dangles, invalid = polygonize_full(unary_union(lines + bridges))
     rings = sorted((Polygon(f.exterior) for f in faces.geoms), key=lambda p: p.area, reverse=True)
-    depth = [sum(other.contains(r) for other in rings[:i]) for i, r in enumerate(rings)]
-    outer = [r for r, d in zip(rings, depth) if d % 2 == 0]
-    inner = [r for r, d in zip(rings, depth) if d % 2 == 1]
-    open_length = sum(g.length for g in (cuts, dangles, invalid))
-    return {"outer": tuple(outer), "inner": tuple(inner), "depth": tuple(depth),
-            "open_length": open_length, "gaps_closed": tuple(gaps)}
+    depth = [sum(bigger.contains(r) for bigger in rings[:i]) for i, r in enumerate(rings)]
+    return {
+        "outer": tuple(r for r, d in zip(rings, depth) if d % 2 == 0),
+        "inner": tuple(r for r, d in zip(rings, depth) if d % 2 == 1),
+        "open_length": cuts.length + dangles.length + invalid.length,
+        "gaps_closed": tuple(gaps),
+    }
 
 
 def get_open_lines(path, tol=0.05):
-    """Drawn lines that do not lie on any closed contour (e.g. slot centre lines) – not cut by the laser."""
+    """Drawn lines that are not part of a closed contour (e.g. slot centre lines); not cut by the laser."""
     c = get_contours(path)
-    boundary = unary_union([p.exterior for p in c["outer"] + c["inner"]]).buffer(tol)
-    return [l for l in load_cut_lines(path) if not boundary.contains(l)]
+    contour_lines = unary_union([p.exterior for p in c["outer"] + c["inner"]]).buffer(tol)
+    return [line for line in load_cut_lines(path) if not contour_lines.contains(line)]
+
+
+# --- Provided features (corrected) ---
+
+def get_dxf_bounds(path):
+    """Width and height (mm) of the axis-aligned bounding box of the cut geometry."""
+    lines = load_cut_lines(path)
+    if not lines:
+        return None, None
+    x0, y0, x1, y1 = unary_union(lines).bounds
+    return x1 - x0, y1 - y0
+
+
+def get_cutting_length(path):
+    """Cutting length (mm) = perimeter of all closed contours (outer contour + holes)."""
+    c = get_contours(path)
+    return sum(p.exterior.length for p in c["outer"] + c["inner"])
 
 
 def get_number_of_holes(path):
-    """Number of inner contours (holes and internal cut-outs) of the part."""
+    """Number of inner contours (holes and cut-outs)."""
     return len(get_contours(path)["inner"])
 
 
-# ---------------------------------------------------------------------------
-# Additional complexity-related features
-# ---------------------------------------------------------------------------
+# --- Additional features ---
+
 def _turning_angles(ring):
-    """Absolute direction change (deg) at each vertex of a closed ring."""
+    """Direction change (degrees) at every vertex of a closed ring."""
     pts = np.asarray(ring.coords)[:-1]
     if len(pts) < 3:
         return np.array([])
@@ -239,10 +223,9 @@ def _turning_angles(ring):
 
 
 def get_sharp_corners(polygons, min_angle=30.0):
-    """Coordinates (n x 2 array) of vertices where the contour direction changes by more than min_angle degrees.
+    """Coordinates (n x 2) of the vertices where the contour turns by more than min_angle degrees.
 
-    Arcs are flattened with a small sagitta, so their segments turn by only a few
-    degrees and tangent line-arc transitions turn by ~0 deg; only real corners count.
+    Arc segments turn by only a few degrees, so arcs and tangent line-arc transitions are not counted.
     """
     corners = []
     for p in polygons:
@@ -254,78 +237,61 @@ def get_sharp_corners(polygons, min_angle=30.0):
 
 
 def count_sharp_corners(polygons, min_angle=30.0):
-    """Number of sharp corners (see get_sharp_corners)."""
     return len(get_sharp_corners(polygons, min_angle))
 
 
 def get_additional_features(path):
-    """Compute additional complexity-related features for one DXF file (units: mm, mm^2)."""
+    """Additional complexity features of one drawing (definitions in 3-Additional_Features.ipynb)."""
     c = get_contours(path)
     outer, inner = c["outer"], c["inner"]
-    # edges = drawn entities that belong to a cut contour (construction lines excluded)
-    n_edges = len(load_cut_lines(path)) - len(get_open_lines(path))
-    # material area by the even-odd rule: XOR of all rings (outer minus holes plus parts inside holes)
-    part = reduce(lambda a, b: a.symmetric_difference(b), outer + inner) if outer else Polygon()
-    hull = unary_union(outer).convex_hull if outer else Polygon()
-    min_x, min_y, max_x, max_y = part.bounds if not part.is_empty else (0, 0, 0, 0)
-    bbox_area = (max_x - min_x) * (max_y - min_y)
-    inner_len = sum(h.exterior.length for h in inner)
-    outer_len = sum(o.exterior.length for o in outer)
-    # smallest inner contour, expressed as equivalent circle diameter
-    min_inner_d = min((2 * math.sqrt(h.area / math.pi) for h in inner), default=np.nan)
+    contours = outer + inner
+    if not outer:
+        raise ValueError(f"{path}: no closed outer contour")
+
+    # material = outer contours minus holes (plus parts lying inside holes)
+    part = reduce(lambda a, b: a.symmetric_difference(b), contours)
+    x0, y0, x1, y1 = part.bounds
+    bbox_area = (x1 - x0) * (y1 - y0)
+    outer_area = unary_union(outer)
+    inner_length = sum(h.exterior.length for h in inner)
+    outer_length = sum(o.exterior.length for o in outer)
+    hole_diameters = [2 * math.sqrt(h.area / math.pi) for h in inner]   # equivalent circle diameter
+
     return {
-        "n_edges": n_edges,
+        "n_edges": len(load_cut_lines(path)) - len(get_open_lines(path)),
         "n_outer_contours": len(outer),
-        "n_contours": len(outer) + len(inner),           # = number of piercings
-        "n_sharp_corners": count_sharp_corners(outer + inner),
+        "n_contours": len(contours),                      # = number of piercings
+        "n_sharp_corners": count_sharp_corners(contours),
         "part_area": part.area,
-        "rectangularity": part.area / bbox_area if bbox_area else np.nan,
-        "convexity": unary_union(outer).area / hull.area if hull.area else np.nan,
-        "inner_cut_share": inner_len / (inner_len + outer_len) if outer_len else np.nan,
-        "min_inner_diameter": min_inner_d,
+        "rectangularity": part.area / bbox_area,
+        "convexity": outer_area.area / outer_area.convex_hull.area,
+        "inner_cut_share": inner_length / (inner_length + outer_length),
+        "min_inner_diameter": min(hole_diameters, default=np.nan),
         "open_length": c["open_length"],
         "n_gaps_closed": len(c["gaps_closed"]),
         "max_gap": max(c["gaps_closed"], default=0.0),
     }
 
 
-# ---------------------------------------------------------------------------
-# Visualisation
-# ---------------------------------------------------------------------------
-def load_dxf_geometry(file_path):
-    """Extract 2D geometry from a DXF file: (closed contours as Polygons, open LineStrings)."""
-    c = get_contours(file_path)
-    polygons = c["outer"] + c["inner"]
-    lines = load_cut_lines(file_path)
-    return polygons, lines
+# --- Plotting ---
 
-
-def plot_dxf(file_path, ax=None, title=None, show_contours=False, show_points=False):
-    """Plot all cut geometry (incl. arcs) of a DXF file.
-
-    show_contours colours the detected outer contour(s) blue and inner contours red,
-    which is useful to validate the hole detection visually.
-    """
-    own_fig = ax is None
-    if own_fig:
-        plt.figure(figsize=(8, 8))
-        ax = plt.gca()
+def plot_dxf(path, ax=None, title=None, show_contours=False, show_points=False):
+    """Draw a part. show_contours fills the outer contour blue and the holes red."""
+    if ax is None:
+        _, ax = plt.subplots(figsize=(8, 8))
     ax.set_aspect("equal", "datalim")
-    for line in load_cut_lines(file_path):
-        x, y = line.xy
-        ax.plot(x, y, color="black", linewidth=0.8)
+    for line in load_cut_lines(path):
+        ax.plot(*line.xy, color="black", linewidth=0.8)
     if show_contours:
-        c = get_contours(file_path)
+        c = get_contours(path)
         for p in c["outer"]:
             ax.fill(*p.exterior.xy, color="tab:blue", alpha=0.15)
         for p in c["inner"]:
             ax.fill(*p.exterior.xy, color="tab:red", alpha=0.5)
     if show_points:
-        for e in ezdxf.readfile(file_path).modelspace().query("POINT"):
+        for e in ezdxf.readfile(path).modelspace().query("POINT"):
             ax.plot(e.dxf.location.x, e.dxf.location.y, "x", color="tab:orange")
-    ax.set_title(title or f"DXF Shape: {file_path}")
+    ax.set_title(os.path.basename(path) if title is None else title)
     ax.set_xlabel("x [mm]")
     ax.set_ylabel("y [mm]")
-    if own_fig:
-        plt.show()
     return ax
