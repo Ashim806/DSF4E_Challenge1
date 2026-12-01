@@ -1,15 +1,3 @@
-"""Helper functions for the LaserCut DXF analysis (corrected version of helpers_original.py).
-
-Fixes compared to the provided code (validated in 1-Data_Prep.ipynb):
-1. get_dxf_bounds: arcs were treated as full circles, and POINT markers were included.
-2. get_cutting_length: the arc angle was |end - start| (DXF arcs run counter-clockwise),
-   and construction lines that are not cut were counted.
-3. get_number_of_holes: holes were only searched in CIRCLEs and closed polylines, but the files
-   contain no polylines; round outer contours were counted as holes.
-4. plot_dxf: arcs were not drawn.
-
-All lengths are in mm.
-"""
 import math
 import os
 from functools import lru_cache, reduce
@@ -33,8 +21,6 @@ def dxf_path(n):
     """Path of drawing number n, e.g. dxf_path(12) -> data/raw/dxf/Geo (12).DXF"""
     return os.path.join(DXF_DIR, f"Geo ({n}).DXF")
 
-
-# --- Reading geometry ---
 
 def _entity_points(e):
     """2D vertices of a cut entity (arcs and circles approximated by short segments)."""
@@ -63,8 +49,6 @@ def load_cut_lines(path):
                 lines.append(LineString(pts))
     return tuple(lines)
 
-
-# --- Reference values, only used to validate the features ---
 
 def get_header_extents(path):
     """Width and height stored by the CAD system in the DXF header ($EXTMIN/$EXTMAX)."""
@@ -104,8 +88,6 @@ def get_provided_bbox(path):
             ys += [e.dxf.start.y, e.dxf.end.y]
     return min(xs), min(ys), max(xs), max(ys)
 
-
-# --- Contours ---
 
 def _snap_endpoints(lines):
     """Merge line endpoints closer than SNAP_TOL (floating point noise in the CAD export)."""
@@ -155,16 +137,6 @@ def _close_gaps(lines):
 
 @lru_cache(maxsize=None)
 def get_contours(path):
-    """Closed contours of a drawing (cached per file, do not modify the result).
-
-    Closed rings are classified by how many other rings contain them:
-    0 = outer contour, 1 = hole, 2 = a separate part inside a hole, ...
-
-    Returns a dict with
-        outer, inner : contours as Polygons, largest first
-        open_length  : length (mm) of lines that are not part of a closed contour
-        gaps_closed  : widths (mm) of the drawing gaps that were closed
-    """
     lines = _snap_endpoints(load_cut_lines(path))
     bridges, gaps = _close_gaps(lines)
     faces, cuts, dangles, invalid = polygonize_full(unary_union(lines + bridges))
@@ -184,8 +156,6 @@ def get_open_lines(path, tol=0.05):
     contour_lines = unary_union([p.exterior for p in c["outer"] + c["inner"]]).buffer(tol)
     return [line for line in load_cut_lines(path) if not contour_lines.contains(line)]
 
-
-# --- Provided features (corrected) ---
 
 def get_dxf_bounds(path):
     """Width and height (mm) of the axis-aligned bounding box of the cut geometry."""
@@ -207,8 +177,6 @@ def get_number_of_holes(path):
     return len(get_contours(path)["inner"])
 
 
-# --- Additional features ---
-
 def _turning_angles(ring):
     """Direction change (degrees) at every vertex of a closed ring."""
     pts = np.asarray(ring.coords)[:-1]
@@ -223,10 +191,6 @@ def _turning_angles(ring):
 
 
 def get_sharp_corners(polygons, min_angle=30.0):
-    """Coordinates (n x 2) of the vertices where the contour turns by more than min_angle degrees.
-
-    Arc segments turn by only a few degrees, so arcs and tangent line-arc transitions are not counted.
-    """
     corners = []
     for p in polygons:
         ring = p.exterior.simplify(GRID)
@@ -272,8 +236,6 @@ def get_additional_features(path):
         "max_gap": max(c["gaps_closed"], default=0.0),
     }
 
-
-# --- Plotting ---
 
 def plot_dxf(path, ax=None, title=None, show_contours=False, show_points=False):
     """Draw a part. show_contours fills the outer contour blue and the holes red."""
