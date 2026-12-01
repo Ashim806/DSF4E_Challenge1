@@ -16,9 +16,14 @@ and fixed here (details in 1-Data_Prep.ipynb):
    rings) was counted as a hole.
 4. load_dxf_geometry / plot_dxf ignored ARC entities, so plots were incomplete.
 
+Unreadable files raise an exception instead of printing a message and returning None,
+so problems surface immediately rather than as NaN values later. Parsed geometry is
+cached per file (load_cut_lines, get_contours), so repeated calls do not re-read it.
+
 All coordinates are in millimetres ($INSUNITS = 4 in every file).
 """
 import math
+from functools import lru_cache, reduce
 
 import ezdxf
 import matplotlib.pyplot as plt
@@ -51,11 +56,8 @@ def _entity_points(e):
     return []
 
 
-def load_cut_lines(path):
-    """Return all cut geometry of a DXF file as a list of shapely LineStrings.
-
-    POINT entities are ignored: they mark positions (e.g. slot centres) but are not cut.
-    """
+@lru_cache(maxsize=None)
+def _read_cut_lines(path):
     msp = ezdxf.readfile(path).modelspace()
     lines = []
     for e in msp:
@@ -63,7 +65,15 @@ def load_cut_lines(path):
             pts = _entity_points(e)
             if len(pts) >= 2:
                 lines.append(LineString(pts))
-    return lines
+    return tuple(lines)
+
+
+def load_cut_lines(path):
+    """Return all cut geometry of a DXF file as a list of shapely LineStrings.
+
+    POINT entities are ignored: they mark positions (e.g. slot centres) but are not cut.
+    """
+    return list(_read_cut_lines(path))
 
 
 def get_header_extents(path):
@@ -81,15 +91,11 @@ def get_header_extents(path):
 # ---------------------------------------------------------------------------
 def get_dxf_bounds(path):
     """Compute the axis-aligned bounding box (width, height) in mm of the cut geometry."""
-    try:
-        lines = load_cut_lines(path)
-        if not lines:
-            return None, None
-        min_x, min_y, max_x, max_y = unary_union(lines).bounds
-        return max_x - min_x, max_y - min_y
-    except Exception as ex:
-        print(f"Error reading {path}: {ex}")
+    lines = load_cut_lines(path)
+    if not lines:
         return None, None
+    min_x, min_y, max_x, max_y = unary_union(lines).bounds
+    return max_x - min_x, max_y - min_y
 
 
 def get_cutting_length(path):
@@ -98,12 +104,8 @@ def get_cutting_length(path):
     Construction lines that do not belong to a closed contour (e.g. slot centre lines
     marked with POINTs) are not cut by the laser and are therefore excluded.
     """
-    try:
-        c = get_contours(path)
-        return sum(p.exterior.length for p in c["outer"] + c["inner"])
-    except Exception as ex:
-        print(f"Error reading {path}: {ex}")
-        return None
+    c = get_contours(path)
+    return sum(p.exterior.length for p in c["outer"] + c["inner"])
 
 
 def get_drawn_length(path):
@@ -112,12 +114,7 @@ def get_drawn_length(path):
     This is what the original get_cutting_length intended (with the arc bug fixed).
     Used to validate get_cutting_length: drawn length - cutting length = construction lines.
     """
-    try:
-        msp = ezdxf.readfile(path).modelspace()
-    except ezdxf.DXFError:
-        print(f"DXF read error: {path}")
-        return None
-
+    msp = ezdxf.readfile(path).modelspace()
     total_length = 0.0
     for e in msp:
         etype = e.dxftype()
@@ -166,50 +163,63 @@ def get_contours(path, snap_tol=0.01, gap_tol=1.0):
     """Build closed contours from LINE/ARC/CIRCLE entities.
 
     1. Endpoints closer than snap_tol (mm) are merged (numerical noise).
-    2. Remaining open ends are connected to the nearest other open end if the gap is
+    2. Remaining open ends are joined in pairs, shortest gap first, if the gap is
        smaller than gap_tol (mm); such gaps are drawing errors and are reported.
-    3. Closed rings are found with shapely.polygonize; nesting depth decides whether
-       a ring is an outer contour (depth 0) or an inner contour (depth >= 1).
+    3. Closed rings are found with shapely.polygonize and classified by nesting depth
+       with the even-odd rule: depth 0 = outer contour, 1 = hole, 2 = a separate part
+       lying inside a hole (counted as outer contour), 3 = hole in that part, ...
+       (No drawing in this data set has a part inside a hole.)
 
     Returns a dict with
         outer       : outer contours (Polygons), largest first
         inner       : inner contours (holes / internal cut-outs)
+        depth       : nesting depth of every ring (rings sorted by area, largest first)
         open_length : length of geometry not belonging to a closed contour
                       (construction lines such as slot centre lines)
         gaps_closed : list of gap widths (mm) that were closed in step 2
+    The result is cached per file; the lists are copies, so callers may modify them.
     """
+    c = _build_contours(path, snap_tol, gap_tol)
+    return {k: list(v) if isinstance(v, (list, tuple)) else v for k, v in c.items()}
+
+
+@lru_cache(maxsize=None)
+def _build_contours(path, snap_tol, gap_tol):
     lines = _snap_endpoints(load_cut_lines(path), snap_tol)
     free = _free_endpoints(lines, snap_tol)
     gaps = []
     if len(free) > 1:
         dist = np.linalg.norm(free[:, None] - free[None], axis=2)
-        np.fill_diagonal(dist, np.inf)
+        pairs = sorted((dist[i, j], i, j) for i in range(len(free)) for j in range(i + 1, len(free))
+                       if dist[i, j] < gap_tol)
         used = set()
-        for i in np.argsort(dist.min(axis=1)):
-            j = int(np.argmin(dist[i]))
-            if i in used or j in used or dist[i, j] >= gap_tol:
+        for d_ij, i, j in pairs:          # shortest gaps first, every open end used at most once
+            if i in used or j in used:
                 continue
             lines.append(LineString([free[i], free[j]]))
-            gaps.append(float(dist[i, j]))
+            gaps.append(float(d_ij))
             used.update((i, j))
     faces, cuts, dangles, invalid = polygonize_full(unary_union(lines))
     # every closed contour is the exterior ring of exactly one face
     rings = sorted((Polygon(f.exterior) for f in faces.geoms), key=lambda p: p.area, reverse=True)
     depth = [sum(other.contains(r) for other in rings[:i]) for i, r in enumerate(rings)]
-    outer = [r for r, d in zip(rings, depth) if d == 0]
-    inner = [r for r, d in zip(rings, depth) if d >= 1]
+    outer = [r for r, d in zip(rings, depth) if d % 2 == 0]
+    inner = [r for r, d in zip(rings, depth) if d % 2 == 1]
     open_length = sum(g.length for g in (cuts, dangles, invalid))
-    return {"outer": outer, "inner": inner, "depth": depth,
-            "open_length": open_length, "gaps_closed": gaps}
+    return {"outer": tuple(outer), "inner": tuple(inner), "depth": tuple(depth),
+            "open_length": open_length, "gaps_closed": tuple(gaps)}
+
+
+def get_open_lines(path, tol=0.05):
+    """Drawn lines that do not lie on any closed contour (e.g. slot centre lines) – not cut by the laser."""
+    c = get_contours(path)
+    boundary = unary_union([p.exterior for p in c["outer"] + c["inner"]]).buffer(tol)
+    return [l for l in load_cut_lines(path) if not boundary.contains(l)]
 
 
 def get_number_of_holes(path):
     """Number of inner contours (holes and internal cut-outs) of the part."""
-    try:
-        return len(get_contours(path)["inner"])
-    except Exception as ex:
-        print(f"Error reading {path}: {ex}")
-        return None
+    return len(get_contours(path)["inner"])
 
 
 # ---------------------------------------------------------------------------
@@ -250,12 +260,12 @@ def count_sharp_corners(polygons, min_angle=30.0):
 
 def get_additional_features(path):
     """Compute additional complexity-related features for one DXF file (units: mm, mm^2)."""
-    msp = ezdxf.readfile(path).modelspace()
     c = get_contours(path)
     outer, inner = c["outer"], c["inner"]
     # edges = drawn entities that belong to a cut contour (construction lines excluded)
-    n_edges = sum(1 for e in msp if e.dxftype() in CUT_TYPES) - _n_open_entities(path)
-    part = unary_union(outer).difference(unary_union(inner)) if outer else Polygon()
+    n_edges = len(load_cut_lines(path)) - len(get_open_lines(path))
+    # material area by the even-odd rule: XOR of all rings (outer minus holes plus parts inside holes)
+    part = reduce(lambda a, b: a.symmetric_difference(b), outer + inner) if outer else Polygon()
     hull = unary_union(outer).convex_hull if outer else Polygon()
     min_x, min_y, max_x, max_y = part.bounds if not part.is_empty else (0, 0, 0, 0)
     bbox_area = (max_x - min_x) * (max_y - min_y)
@@ -277,13 +287,6 @@ def get_additional_features(path):
         "n_gaps_closed": len(c["gaps_closed"]),
         "max_gap": max(c["gaps_closed"], default=0.0),
     }
-
-
-def _n_open_entities(path):
-    """Number of drawn entities that are not part of any closed contour."""
-    c = get_contours(path)
-    boundary = unary_union([p.exterior for p in c["outer"] + c["inner"]]).buffer(0.05)
-    return sum(1 for l in load_cut_lines(path) if not boundary.contains(l))
 
 
 # ---------------------------------------------------------------------------

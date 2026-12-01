@@ -13,3 +13,8 @@
 /playful_penguins.zip
 /requirements.txt
 /table.png
+# generated files in any folder (patterns without a leading "/" match at every level)
+__pycache__/
+.ipynb_checkpoints/
+.venv/
+.DS_Store

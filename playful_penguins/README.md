@@ -22,7 +22,7 @@ complexity-related features (provided, corrected and additional) for LaserCut's 
 
 ## Requirements
 
-Python ≥ 3.10 and the packages in `requirements.txt`:
+`requirements.txt` pins the exact versions we tested (with Python 3.15). numpy 2.5.5 needs **Python ≥ 3.12**:
 
 ```bash
 python -m venv .venv
@@ -30,8 +30,11 @@ source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-Tested with Python 3.15, pandas 3.1.2, numpy 2.5.5, matplotlib 3.11.2, seaborn 0.13.2, ezdxf 1.4.5, shapely 2.2.0.
-matplotlib ≥ 3.10 is required (`boxplot(orientation=...)`).
+With an older Python, install the packages without pins instead (matplotlib ≥ 3.10 is required for `boxplot(orientation=...)`):
+
+```bash
+pip install pandas numpy "matplotlib>=3.10" seaborn ezdxf shapely jupyter nbconvert
+```
 
 ## How to run
 
