@@ -7,7 +7,7 @@ complexity-related features (provided, corrected and additional) for LaserCut's 
 
 | file / folder | content |
 |---|---|
-| `presentation/playful_penguins_presentation.pptx` | presentation slides (main part + appendix, speaker notes included); `.pdf` = the same slides as PDF |
+| `presentation/playful_penguins_presentation.pdf` | presentation slides as PDF (main part: slides 1–14, appendix: slides 15–31) |
 | `1-Data_Prep.ipynb` | data preparation: quality checks and cleaning of the sales data, linking with the DXF files, validation of the provided helper functions, feature calculation, imputation of missing customers/quantities, export |
 | `2-EDA.ipynb` | explorative data analysis: customer structure, provided complexity features (univariate, bivariate/multivariate, outliers, PCA), interpretation and limitations |
 | `3-Additional_Features.ipynb` | additional complexity features: definition and technical relevance, validation on selected drawings, analysis, added value |
