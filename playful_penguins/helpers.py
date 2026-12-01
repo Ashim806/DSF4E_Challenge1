@@ -38,6 +38,8 @@ def _entity_points(e):
     return []
 
 
+# Cached: every feature function calls this for the same file, so each DXF is parsed only once.
+# Returns a tuple (immutable) because the cached result is shared between all callers.
 @lru_cache(maxsize=None)
 def load_cut_lines(path):
     """All cut geometry of a drawing as shapely LineStrings (POINT markers are not cut)."""
@@ -135,6 +137,7 @@ def _close_gaps(lines):
     return bridges, gaps
 
 
+#we use caching here cause the same method is reused for different plots.
 @lru_cache(maxsize=None)
 def get_contours(path):
     lines = _snap_endpoints(load_cut_lines(path))
